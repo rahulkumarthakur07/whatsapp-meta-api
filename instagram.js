@@ -153,6 +153,11 @@ export function registerInstagramRoutes(app, deps) {
   /** @type {string | null} */
   let webhookVerifiedAt = saved.webhookVerifiedAt || null
   let webhookPostsReceived = 0
+  let webhookPostsRejected = 0
+  /** @type {string | null} */
+  let lastWebhookRejectReason = null
+  /** @type {string | null} */
+  let lastWebhookRejectAt = null
   let messagesSent = 0
   let messagesReceived = 0
   /** @type {string | null} */
@@ -493,6 +498,9 @@ export function registerInstagramRoutes(app, deps) {
           : null,
       webhookVerifiedAt,
       webhookPostsReceived,
+      webhookPostsRejected,
+      lastWebhookRejectReason,
+      lastWebhookRejectAt,
       messagesSent,
       messagesReceived,
       availableWebhookFields: store.OFFICIAL_WEBHOOK_FIELDS,
@@ -1201,6 +1209,69 @@ export function registerInstagramRoutes(app, deps) {
     }
   })
 
+  /**
+   * Lab-only: inject a fake inbound IG DM so Chat / Events can be tested
+   * without waiting for Meta webhook delivery.
+   */
+  app.post('/api/instagram/simulate-inbound', (req, res) => {
+    syncMetaFromStore()
+    const body = req.body || {}
+    const senderId = String(body.senderId || body.from || 'ig_lab_tester_001').trim()
+    const text = String(body.text || 'Hello from lab simulate-inbound').trim()
+    const mid = `lab_sim_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+    if (!ig.igUserId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Connect Instagram first so igUserId is known.',
+        config: safeConfig(),
+      })
+    }
+    const payload = {
+      object: 'instagram',
+      entry: [
+        {
+          id: ig.igUserId,
+          time: Date.now(),
+          messaging: [
+            {
+              sender: { id: senderId },
+              recipient: { id: ig.igUserId },
+              timestamp: Date.now(),
+              message: { mid, text },
+            },
+          ],
+        },
+      ],
+    }
+    webhookPostsReceived += 1
+    parseInstagramWebhook(payload)
+    if (!ig.testRecipientIgsid) {
+      ig.testRecipientIgsid = senderId
+      persistConnection()
+    }
+    pushEvent({
+      type: 'raw_webhook',
+      messageText: 'Instagram simulate-inbound (lab)',
+      payload: { channel: 'instagram', source: 'simulate_inbound', senderId, text },
+    })
+    store.pushWebhookEvent({
+      kind: 'simulate_inbound',
+      senderId,
+      text,
+      messageId: mid,
+    })
+    broadcastSse({ kind: 'instagram_webhook', webhookPostsReceived })
+    return res.json({
+      ok: true,
+      simulated: true,
+      senderId,
+      text,
+      messageId: mid,
+      config: safeConfig(),
+      note: 'This only tests the lab parser/chat. Real Meta DMs still need Configure webhooks Verify + an inbound DM to @your account.',
+    })
+  })
+
   app.post('/api/instagram/send', async (req, res) => {
     const body = req.body || {}
     const to = String(body.to || ig.testRecipientIgsid || '').trim()
@@ -1268,6 +1339,9 @@ export function registerInstagramRoutes(app, deps) {
       connectionStatus: tokenStatus(),
       webhookVerifiedAt,
       webhookPostsReceived,
+      webhookPostsRejected,
+      lastWebhookRejectReason,
+      lastWebhookRejectAt,
       messagesSent,
       messagesReceived,
       webhookSubscribed,
@@ -1745,14 +1819,37 @@ export function registerInstagramRoutes(app, deps) {
     syncMetaFromStore()
     const sig = verifyHubSignature(req, ig.appSecret)
     if (ig.appSecret && !sig.ok) {
+      webhookPostsRejected += 1
+      lastWebhookRejectReason = sig.reason || 'signature_rejected'
+      lastWebhookRejectAt = nowIso()
       console.warn('[instagram webhook] signature rejected', sig.reason)
       store.pushWebhookEvent({ kind: 'signature_rejected', reason: sig.reason })
+      pushEvent({
+        type: 'api_error',
+        messageText: `Instagram webhook signature rejected (${sig.reason})`,
+        payload: {
+          channel: 'instagram',
+          source: 'webhook_signature',
+          reason: sig.reason,
+          hint:
+            'App Secret in Playground settings must match Meta App → Settings → Basic. Wrong secret = Meta POSTs never enter Chat.',
+        },
+      })
+      persistConnection()
+      broadcastSse({
+        kind: 'instagram_webhook',
+        webhookPostsReceived,
+        webhookPostsRejected,
+        lastWebhookRejectReason,
+      })
       return res.sendStatus(403)
     }
 
     // Acknowledge quickly; process asynchronously
     res.sendStatus(200)
     webhookPostsReceived += 1
+    lastWebhookRejectReason = null
+    persistConnection()
 
     setImmediate(() => {
       try {
