@@ -615,24 +615,108 @@ export function registerInstagramRoutes(app, deps) {
   }
 
   async function fetchIgProfile() {
-    const me = await fetch(
-      `${graphInstagramUrl('/me')}?fields=id,username,name,account_type,profile_picture_url&access_token=${encodeURIComponent(ig.accessToken)}`,
-    )
-    const meBody = await me.json()
-    if (me.ok) {
-      connectedAccount = meBody
-      if (meBody?.id) ig.igUserId = String(meBody.id)
-      return meBody
+    const probed = await probeInstagramCredentials()
+    return probed.ok ? probed.account : null
+  }
+
+  /**
+   * Try Instagram Graph /me, then Facebook Page → Instagram business account.
+   * Returns Meta error bodies so the UI can show the real reason.
+   */
+  async function probeInstagramCredentials() {
+    const errors = []
+    const hints = []
+
+    if (ig.appId && ig.igUserId && String(ig.igUserId) === String(ig.appId)) {
+      hints.push(
+        'Stored IG User ID equals Meta App ID. That is wrong. Disconnect and connect again via Unified Login, or paste the real Instagram professional account ID.',
+      )
     }
-    // Fallback: Facebook Graph node
-    const fb = await igGraphFetch(
-      `/${ig.igUserId}?fields=id,username,name,profile_picture_url,account_type`,
-    )
-    if (fb.ok) {
-      connectedAccount = fb.body
-      return fb.body
+    if (ig.appSecret && ig.accessToken && ig.accessToken === ig.appSecret) {
+      hints.push(
+        'Stored access token matches App Secret. That is wrong. Disconnect and complete Login URL OAuth (do not paste App Secret as a token).',
+      )
     }
-    return null
+
+    // 1) Instagram User token host
+    try {
+      const me = await fetch(
+        `${graphInstagramUrl('/me')}?fields=id,username,name,account_type,profile_picture_url&access_token=${encodeURIComponent(ig.accessToken)}`,
+      )
+      const meBody = await me.json().catch(() => null)
+      if (me.ok && meBody?.id) {
+        connectedAccount = meBody
+        ig.igUserId = String(meBody.id)
+        return { ok: true, account: meBody, via: 'graph.instagram.com/me', errors, hints }
+      }
+      errors.push({ via: 'graph.instagram.com/me', status: me.status, body: meBody })
+    } catch (err) {
+      errors.push({
+        via: 'graph.instagram.com/me',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+
+    // 2) Facebook user/page token → linked Instagram professional account
+    try {
+      const resolved = await resolveIgFromFacebookUserToken(ig.accessToken)
+      if (resolved.ok) {
+        ig.accessToken = resolved.pageAccessToken || ig.accessToken
+        ig.igUserId = resolved.igUserId
+        ig.pageId = resolved.pageId || ig.pageId
+        connectedAccount = {
+          id: resolved.igUserId,
+          username: resolved.username,
+          name: resolved.name,
+          profile_picture_url: resolved.profilePictureUrl,
+          account_type: 'BUSINESS',
+        }
+        return {
+          ok: true,
+          account: connectedAccount,
+          via: 'graph.facebook.com/me/accounts',
+          errors,
+          hints,
+        }
+      }
+      errors.push({
+        via: 'graph.facebook.com/me/accounts',
+        body: resolved.error,
+        pagesFound: Array.isArray(resolved.pages) ? resolved.pages.length : 0,
+      })
+    } catch (err) {
+      errors.push({
+        via: 'graph.facebook.com/me/accounts',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+
+    // 3) Direct Facebook Graph node (only if igUserId looks like a real IG id)
+    if (ig.igUserId && String(ig.igUserId) !== String(ig.appId || '')) {
+      try {
+        const fb = await igGraphFetch(
+          `/${ig.igUserId}?fields=id,username,name,profile_picture_url,account_type`,
+        )
+        if (fb.ok) {
+          connectedAccount = fb.body
+          return { ok: true, account: fb.body, via: 'graph.facebook.com/node', errors, hints }
+        }
+        errors.push({ via: 'graph.facebook.com/node', status: fb.status, body: fb.body })
+      } catch (err) {
+        errors.push({
+          via: 'graph.facebook.com/node',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+
+    return {
+      ok: false,
+      account: null,
+      via: null,
+      errors,
+      hints,
+    }
   }
 
   function parseInstagramWebhook(body) {
@@ -862,25 +946,39 @@ export function registerInstagramRoutes(app, deps) {
   })
 
   app.post('/api/instagram/test-connection', async (_req, res) => {
-    if (!ig.accessToken || !ig.igUserId) {
+    if (!ig.accessToken) {
       return res.status(400).json({
         ok: false,
-        error: 'Configure Instagram access token and IG User ID first.',
+        error: 'No Instagram access token stored. Use Generate Login URL (Unified Login) first.',
         config: safeConfig(),
       })
     }
     try {
-      const account = await fetchIgProfile()
-      if (!account) {
+      const probed = await probeInstagramCredentials()
+      if (!probed.ok) {
+        const firstMeta =
+          probed.errors?.[0]?.body?.error?.message ||
+          probed.errors?.[0]?.error ||
+          probed.hints?.[0] ||
+          'Meta API request failed'
         return res.status(400).json({
           ok: false,
-          error: 'Meta API request failed',
+          error: firstMeta,
+          hints: probed.hints || [],
+          metaErrors: probed.errors || [],
           config: safeConfig(),
+          note: 'Your last successful Meta “business connected” message is not enough. The lab still needs a valid Page/IG token from OAuth callback (or Add account → copy token).',
         })
       }
       connectedAt = nowIso()
+      if (!tokenType) tokenType = 'long'
       persistConnection()
-      return res.json({ ok: true, account, config: safeConfig() })
+      return res.json({
+        ok: true,
+        account: probed.account,
+        via: probed.via,
+        config: safeConfig(),
+      })
     } catch (err) {
       return res.status(500).json({
         ok: false,
