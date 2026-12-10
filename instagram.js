@@ -134,7 +134,7 @@ export function registerInstagramRoutes(app, deps) {
     oauthRedirectOverride: saved.oauthRedirectUri || '',
   }
 
-  /** @type {Map<string, number>} state -> expiresAt ms */
+  /** @type {Map<string, { expires: number, redirectUri: string, mode: string }>} */
   const pendingOauthStates = new Map()
   const OAUTH_STATE_TTL_MS = 10 * 60 * 1000
 
@@ -248,21 +248,41 @@ export function registerInstagramRoutes(app, deps) {
     return `https://graph.instagram.com/${version}${pathname}`
   }
 
-  function mintOauthState() {
+  /**
+   * @param {{ redirectUri?: string, mode?: string }} [meta]
+   */
+  function mintOauthState(meta = {}) {
     const state = crypto.randomBytes(24).toString('hex')
     const expires = Date.now() + OAUTH_STATE_TTL_MS
-    pendingOauthStates.set(state, expires)
-    for (const [k, exp] of pendingOauthStates) {
-      if (exp < Date.now()) pendingOauthStates.delete(k)
+    pendingOauthStates.set(state, {
+      expires,
+      redirectUri: String(meta.redirectUri || '').trim(),
+      mode: String(meta.mode || loginMode()),
+    })
+    for (const [k, entry] of pendingOauthStates) {
+      if (!entry || entry.expires < Date.now()) pendingOauthStates.delete(k)
     }
     return state
   }
 
+  /**
+   * @param {string} state
+   * @returns {false | { redirectUri: string, mode: string }}
+   */
   function consumeOauthState(state) {
     if (!state) return false
-    const exp = pendingOauthStates.get(state)
+    const entry = pendingOauthStates.get(state)
     pendingOauthStates.delete(state)
-    return Boolean(exp && exp >= Date.now())
+    if (!entry) return false
+    // Backward-compat if an old numeric expiry was ever stored
+    if (typeof entry === 'number') {
+      return entry >= Date.now() ? { redirectUri: '', mode: loginMode() } : false
+    }
+    if (entry.expires < Date.now()) return false
+    return {
+      redirectUri: entry.redirectUri || '',
+      mode: entry.mode || loginMode(),
+    }
   }
 
   function resolveOauthRedirectUri() {
@@ -331,8 +351,10 @@ export function registerInstagramRoutes(app, deps) {
     const dataDeletionRequestUrl = `${base}/auth/instagram/data-deletion`
     const loginStartUrl = `${base}/auth/instagram/login`
     const scopes = ig.scopes || DEFAULT_IG_SCOPES
-    const state = stateForLogin || mintOauthState()
     const mode = loginMode()
+    const state =
+      stateForLogin ||
+      mintOauthState({ redirectUri: oauthRedirectUri, mode })
     const unifiedLoginUrl = buildUnifiedLoginUrl(state)
     const instagramLoginUrl = buildInstagramLoginUrl(state)
     const primaryLoginUrl = mode === 'unified' ? unifiedLoginUrl : instagramLoginUrl
@@ -597,21 +619,36 @@ export function registerInstagramRoutes(app, deps) {
   }
 
   async function exchangeFacebookCode(code, redirectUri) {
+    // Strip Facebook's `#_=_` suffix if a client ever forwarded it into the code value.
+    const cleanCode = String(code || '')
+      .replace(/#_=_$/, '')
+      .replace(/#.*$/, '')
+      .trim()
     const params = new URLSearchParams({
       client_id: ig.appId,
       client_secret: ig.appSecret,
       redirect_uri: redirectUri,
-      code,
+      code: cleanCode,
     })
-    const response = await fetch(graphUrl(`/oauth/access_token?${params}`))
-    const text = await response.text()
-    let body = null
-    try {
-      body = text ? JSON.parse(text) : null
-    } catch {
-      body = { raw: text }
+    // Prefer versioned + unversioned Graph OAuth endpoints (same params).
+    const urls = [
+      graphUrl(`/oauth/access_token?${params}`),
+      `https://graph.facebook.com/oauth/access_token?${params}`,
+    ]
+    let last = { ok: false, status: 0, body: null }
+    for (const url of urls) {
+      const response = await fetch(url)
+      const text = await response.text()
+      let body = null
+      try {
+        body = text ? JSON.parse(text) : null
+      } catch {
+        body = { raw: text }
+      }
+      last = { ok: response.ok, status: response.status, body }
+      if (response.ok && body?.access_token) return last
     }
-    return { ok: response.ok, status: response.status, body }
+    return last
   }
 
   async function fetchIgProfile() {
@@ -831,8 +868,9 @@ export function registerInstagramRoutes(app, deps) {
 
   app.post('/api/instagram/oauth/login-url', (_req, res) => {
     syncMetaFromStore()
-    const state = mintOauthState()
     const mode = loginMode()
+    const redirectUri = resolveOauthRedirectUri()
+    const state = mintOauthState({ redirectUri, mode })
     const loginUrl = buildLoginUrl(state)
     if (!loginUrl) {
       return res.status(400).json({
@@ -846,14 +884,14 @@ export function registerInstagramRoutes(app, deps) {
     pushOauthEvent({
       kind: 'login_url_generated',
       mode,
-      redirect: resolveOauthRedirectUri(),
+      redirect: redirectUri,
       configId: ig.configId || null,
     })
     res.json({
       ok: true,
       loginUrl,
       loginMode: mode,
-      redirectUri: resolveOauthRedirectUri(),
+      redirectUri,
       state,
       scopes: mode === 'unified' ? null : ig.scopes,
       configId: ig.configId || null,
@@ -1197,7 +1235,9 @@ export function registerInstagramRoutes(app, deps) {
 
   app.get('/auth/instagram/login', (_req, res) => {
     syncMetaFromStore()
-    const state = mintOauthState()
+    const mode = loginMode()
+    const redirectUri = resolveOauthRedirectUri()
+    const state = mintOauthState({ redirectUri, mode })
     const loginUrl = buildLoginUrl(state)
     if (!loginUrl) {
       return res.status(400).type('html').send(`<!doctype html>
@@ -1207,7 +1247,7 @@ export function registerInstagramRoutes(app, deps) {
   <p>Also set a public HTTPS tunnel base URL (or custom OAuth Redirect URI).</p>
 </body></html>`)
     }
-    pushOauthEvent({ kind: 'login_start', redirect: resolveOauthRedirectUri() })
+    pushOauthEvent({ kind: 'login_start', redirect: redirectUri, mode })
     pushEvent({
       type: 'raw_webhook',
       messageText: 'Instagram Login started',
@@ -1382,12 +1422,13 @@ export function registerInstagramRoutes(app, deps) {
   <p>${error}</p>
 </body></html>`)
     }
-    if (state && !consumeOauthState(state)) {
+    const stateMeta = state ? consumeOauthState(state) : false
+    if (state && !stateMeta) {
       pushOauthEvent({ kind: 'facebook_state_mismatch' })
       return res.status(400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Invalid or expired OAuth state</h1>
-  <p>Generate a new Login URL from the lab and try again.</p>
+  <p>Generate a new Login URL from the lab and try again (do not refresh an old callback tab).</p>
 </body></html>`)
     }
     if (!code) return res.status(400).send('Missing code')
@@ -1398,15 +1439,35 @@ export function registerInstagramRoutes(app, deps) {
 </body></html>`)
     }
     try {
+      // Must match the redirect_uri used when the Login URL was generated.
       const redirectUri =
-        (ig.oauthRedirectOverride || '').trim() || urls.facebookLoginRedirectUri
+        (stateMeta && stateMeta.redirectUri) ||
+        (ig.oauthRedirectOverride || '').trim() ||
+        urls.facebookLoginRedirectUri
       const token = await exchangeFacebookCode(code, redirectUri)
       if (!token.ok || !token.body?.access_token) {
-        pushOauthEvent({ kind: 'facebook_token_failed', body: token.body })
+        pushOauthEvent({
+          kind: 'facebook_token_failed',
+          body: token.body,
+          redirectUri,
+          appId: ig.appId,
+        })
+        const metaMsg = token.body?.error?.message || 'Token exchange failed'
         return res.status(token.status || 400).type('html').send(`<!doctype html>
-<html><body style="font-family:system-ui;padding:2rem">
+<html><body style="font-family:system-ui;padding:2rem;max-width:44rem">
   <h1>Facebook token exchange failed</h1>
+  <p><strong>Error 191</strong> usually means Meta App Domains / Valid OAuth Redirect URIs still do not allow this exact URL.</p>
+  <p>Redirect URI used in token exchange (must be whitelisted exactly):</p>
+  <pre>${redirectUri}</pre>
+  <p>Checklist in Meta App <code>${ig.appId}</code>:</p>
+  <ol>
+    <li>App settings → Basic → App Domains = <code>whatsapp-meta-api.onrender.com</code></li>
+    <li>Facebook Login → Settings → Valid OAuth Redirect URIs includes the URL above</li>
+    <li>Instagram Unified login → Redirect URL selects the same URL (not /webhooks/instagram)</li>
+  </ol>
+  <p>Faster workaround: Meta → Unified login → Add account → copy token + IG id → lab Connect with access token.</p>
   <pre>${JSON.stringify(token.body, null, 2)}</pre>
+  <p style="color:#666">${metaMsg}</p>
 </body></html>`)
       }
 
