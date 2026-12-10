@@ -392,6 +392,20 @@ export function registerInstagramRoutes(app, deps) {
     }
   }
 
+  /**
+   * Unified Login / Facebook Login tokens (EAA…) belong on graph.facebook.com.
+   * Instagram Login tokens belong on graph.instagram.com.
+   * Mixing them causes Meta error 190: "Cannot parse access token".
+   */
+  function shouldUseInstagramGraphHost() {
+    syncMetaFromStore()
+    if (ig.configId) return false
+    if (ig.pageId) return false
+    const token = String(ig.accessToken || '')
+    if (/^EAA/i.test(token)) return false
+    return true
+  }
+
   async function igGraphFetch(pathname, options = {}, useInstagramHost = false) {
     if (!ig.accessToken) {
       const error = new Error('Instagram access token is not configured')
@@ -1088,7 +1102,12 @@ export function registerInstagramRoutes(app, deps) {
       })
     }
     try {
-      const result = await igGraphFetch(`/${ig.igUserId}/subscribed_apps`, {}, true)
+      const useIgHost = shouldUseInstagramGraphHost()
+      const result = await igGraphFetch(
+        `/${ig.igUserId}/subscribed_apps`,
+        {},
+        useIgHost,
+      )
       const data = Array.isArray(result.body?.data) ? result.body.data : []
       const subscribed = result.ok && data.length > 0
       webhookSubscribed = subscribed
@@ -1104,6 +1123,7 @@ export function registerInstagramRoutes(app, deps) {
         ok: result.ok,
         subscribed,
         fields: webhookSubscribedFields,
+        graphHost: useIgHost ? 'graph.instagram.com' : 'graph.facebook.com',
         meta: result.body,
         config: safeConfig(),
       })
@@ -1131,10 +1151,11 @@ export function registerInstagramRoutes(app, deps) {
       const params = new URLSearchParams({
         subscribed_fields: fields.join(','),
       })
+      const useIgHost = shouldUseInstagramGraphHost()
       const result = await igGraphFetch(
         `/${ig.igUserId}/subscribed_apps?${params}`,
         { method: 'POST', body: '{}' },
-        true,
+        useIgHost,
       )
       if (!result.ok) {
         webhookSubscribed = false
@@ -1156,15 +1177,20 @@ export function registerInstagramRoutes(app, deps) {
       pushEvent({
         type: 'raw_webhook',
         messageText: `Instagram subscribed_apps fields=${fields.join(',')}`,
-        payload: { source: 'instagram_subscribe', fields },
+        payload: {
+          source: 'instagram_subscribe',
+          fields,
+          graphHost: useIgHost ? 'graph.instagram.com' : 'graph.facebook.com',
+        },
       })
       return res.json({
         ok: true,
         subscribed: true,
         fields,
+        graphHost: useIgHost ? 'graph.instagram.com' : 'graph.facebook.com',
         meta: result.body,
         config: safeConfig(),
-        note: 'Also enable the same fields under Meta App → Instagram → Webhooks.',
+        note: 'Also enable the same fields under Meta App → Instagram → Configure webhooks.',
       })
     } catch (err) {
       return res.status(500).json({
@@ -1203,7 +1229,7 @@ export function registerInstagramRoutes(app, deps) {
             message: { text },
           }),
         },
-        true,
+        shouldUseInstagramGraphHost(),
       )
       if (!result.ok) {
         return res.status(result.status).json({
