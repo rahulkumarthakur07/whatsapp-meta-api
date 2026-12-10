@@ -101,8 +101,8 @@ function verifyHubSignature(req, appSecret) {
  * @param {(event: object) => void} deps.pushEvent
  * @param {(data: object) => void} deps.broadcastSse
  * @param {() => string} deps.getPublicBaseUrl
- * @param {() => { appId: string, appSecret: string, scopes: string }} [deps.getMetaApp]
- * @param {(patch: { appId?: string, appSecret?: string, scopes?: string }) => { appId: string, appSecret: string, scopes: string }} [deps.saveMetaApp]
+ * @param {() => { appId: string, appSecret: string, scopes: string, configId?: string }} [deps.getMetaApp]
+ * @param {(patch: { appId?: string, appSecret?: string, scopes?: string, configId?: string }) => { appId: string, appSecret: string, scopes: string, configId?: string }} [deps.saveMetaApp]
  * @param {string} [deps.dataDir]
  */
 export function registerInstagramRoutes(app, deps) {
@@ -126,6 +126,11 @@ export function registerInstagramRoutes(app, deps) {
       process.env.INSTAGRAM_APP_SECRET ||
       '',
     scopes: (seededMeta?.scopes || process.env.INSTAGRAM_OAUTH_SCOPES || DEFAULT_IG_SCOPES).trim(),
+    configId:
+      seededMeta?.configId ||
+      process.env.META_LOGIN_CONFIG_ID ||
+      process.env.FACEBOOK_LOGIN_CONFIG_ID ||
+      '',
     oauthRedirectOverride: saved.oauthRedirectUri || '',
   }
 
@@ -186,6 +191,7 @@ export function registerInstagramRoutes(app, deps) {
     ig.appId = meta.appId || ''
     ig.appSecret = meta.appSecret || ''
     ig.scopes = meta.scopes || DEFAULT_IG_SCOPES
+    ig.configId = meta.configId || ''
   }
 
   function persistMetaApp() {
@@ -194,6 +200,7 @@ export function registerInstagramRoutes(app, deps) {
       appId: ig.appId,
       appSecret: ig.appSecret,
       scopes: ig.scopes,
+      configId: ig.configId,
     })
   }
 
@@ -261,15 +268,23 @@ export function registerInstagramRoutes(app, deps) {
   function resolveOauthRedirectUri() {
     const base = getPublicBaseUrl().replace(/\/$/, '')
     const override = (ig.oauthRedirectOverride || '').trim()
+    // Unified Login (config_id) always uses the Facebook callback.
+    if (ig.configId) return override || `${base}/auth/facebook/callback`
     return override || `${base}/auth/instagram/callback`
   }
 
-  function buildLoginUrl(state) {
+  function loginMode() {
+    syncMetaFromStore()
+    return ig.configId ? 'unified' : 'instagram_login'
+  }
+
+  /** Classic Instagram Login (older Meta apps only). */
+  function buildInstagramLoginUrl(state) {
     syncMetaFromStore()
     if (!ig.appId) return null
     const params = new URLSearchParams({
       client_id: ig.appId,
-      redirect_uri: resolveOauthRedirectUri(),
+      redirect_uri: `${getPublicBaseUrl().replace(/\/$/, '')}/auth/instagram/callback`,
       scope: ig.scopes || DEFAULT_IG_SCOPES,
       response_type: 'code',
       state,
@@ -277,20 +292,53 @@ export function registerInstagramRoutes(app, deps) {
     return `https://www.instagram.com/oauth/authorize?${params.toString()}`
   }
 
+  /**
+   * Facebook Login for Business / Unified Login (required for newer Meta apps).
+   * Uses config_id instead of scope list.
+   */
+  function buildUnifiedLoginUrl(state) {
+    syncMetaFromStore()
+    if (!ig.appId || !ig.configId) return null
+    const base = getPublicBaseUrl().replace(/\/$/, '')
+    const redirectUri =
+      (ig.oauthRedirectOverride || '').trim() || `${base}/auth/facebook/callback`
+    const version = ig.apiVersion.replace(/^\/+|\/+$/g, '') || 'v21.0'
+    const params = new URLSearchParams({
+      client_id: ig.appId,
+      config_id: ig.configId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      override_default_response_type: 'true',
+      state,
+      display: 'popup',
+    })
+    return `https://www.facebook.com/${version}/dialog/oauth?${params.toString()}`
+  }
+
+  function buildLoginUrl(state) {
+    syncMetaFromStore()
+    if (ig.configId) return buildUnifiedLoginUrl(state)
+    return buildInstagramLoginUrl(state)
+  }
+
   function publicUrls(stateForLogin = null) {
+    syncMetaFromStore()
     const base = getPublicBaseUrl().replace(/\/$/, '')
     const webhookCallbackUrl = `${base}/webhooks/instagram`
-    const oauthRedirectUri = resolveOauthRedirectUri()
     const facebookLoginRedirectUri = `${base}/auth/facebook/callback`
+    const oauthRedirectUri = resolveOauthRedirectUri()
     const deauthorizeCallbackUrl = `${base}/auth/instagram/deauthorize`
     const dataDeletionRequestUrl = `${base}/auth/instagram/data-deletion`
     const loginStartUrl = `${base}/auth/instagram/login`
     const scopes = ig.scopes || DEFAULT_IG_SCOPES
     const state = stateForLogin || mintOauthState()
-    const instagramLoginUrl = buildLoginUrl(state)
+    const mode = loginMode()
+    const unifiedLoginUrl = buildUnifiedLoginUrl(state)
+    const instagramLoginUrl = buildInstagramLoginUrl(state)
+    const primaryLoginUrl = mode === 'unified' ? unifiedLoginUrl : instagramLoginUrl
 
-    let facebookLoginDialogUrl = null
-    if (ig.appId) {
+    let facebookLoginDialogUrl = unifiedLoginUrl
+    if (!facebookLoginDialogUrl && ig.appId) {
       const params = new URLSearchParams({
         client_id: ig.appId,
         redirect_uri: facebookLoginRedirectUri,
@@ -311,8 +359,12 @@ export function registerInstagramRoutes(app, deps) {
       deauthorizeCallbackUrl,
       dataDeletionRequestUrl,
       loginStartUrl,
+      loginMode: mode,
+      configId: ig.configId || null,
       instagramLoginUrl,
       facebookLoginDialogUrl,
+      unifiedLoginUrl,
+      primaryLoginUrl,
       scopes,
       oauthState: state,
     }
@@ -374,8 +426,12 @@ export function registerInstagramRoutes(app, deps) {
       deauthorizeCallbackUrl: urls.deauthorizeCallbackUrl,
       dataDeletionRequestUrl: urls.dataDeletionRequestUrl,
       loginStartUrl: urls.loginStartUrl,
+      loginMode: urls.loginMode,
+      configId: urls.configId,
       instagramLoginUrl: urls.instagramLoginUrl,
       facebookLoginDialogUrl: urls.facebookLoginDialogUrl,
+      unifiedLoginUrl: urls.unifiedLoginUrl,
+      primaryLoginUrl: urls.primaryLoginUrl,
       scopes: urls.scopes,
       appId: ig.appId || null,
       hasAppSecret: Boolean(ig.appSecret),
@@ -449,6 +505,9 @@ export function registerInstagramRoutes(app, deps) {
       if (next && !next.includes('•')) {
         ig.appSecret = next
       }
+    }
+    if (typeof body.configId === 'string' || typeof body.facebookLoginConfigId === 'string') {
+      ig.configId = String(body.configId || body.facebookLoginConfigId || '').trim()
     }
     if (typeof body.scopes === 'string' && body.scopes.trim()) {
       ig.scopes = body.scopes
@@ -689,21 +748,31 @@ export function registerInstagramRoutes(app, deps) {
   app.post('/api/instagram/oauth/login-url', (_req, res) => {
     syncMetaFromStore()
     const state = mintOauthState()
+    const mode = loginMode()
     const loginUrl = buildLoginUrl(state)
     if (!loginUrl) {
       return res.status(400).json({
         ok: false,
-        error: 'Set Meta App ID in Playground settings first.',
+        error: ig.configId
+          ? 'Set Meta App ID + Configuration ID (config_id) in Playground settings first.'
+          : 'Set Meta App ID in Playground settings first. For new Meta apps, also set Facebook Login Configuration ID.',
         config: safeConfig(),
       })
     }
-    pushOauthEvent({ kind: 'login_url_generated', redirect: resolveOauthRedirectUri() })
+    pushOauthEvent({
+      kind: 'login_url_generated',
+      mode,
+      redirect: resolveOauthRedirectUri(),
+      configId: ig.configId || null,
+    })
     res.json({
       ok: true,
       loginUrl,
+      loginMode: mode,
       redirectUri: resolveOauthRedirectUri(),
       state,
-      scopes: ig.scopes,
+      scopes: mode === 'unified' ? null : ig.scopes,
+      configId: ig.configId || null,
       config: safeConfig(),
     })
   })
@@ -1170,6 +1239,37 @@ export function registerInstagramRoutes(app, deps) {
     }
   })
 
+  async function resolveIgFromFacebookUserToken(userToken) {
+    const accountsUrl = graphUrl(
+      `/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(userToken)}`,
+    )
+    const accountsRes = await fetch(accountsUrl)
+    const accountsBody = await accountsRes.json().catch(() => null)
+    if (!accountsRes.ok) {
+      return { ok: false, error: accountsBody, pages: [] }
+    }
+    const pages = Array.isArray(accountsBody?.data) ? accountsBody.data : []
+    for (const page of pages) {
+      const igNode = page?.instagram_business_account
+      if (igNode?.id) {
+        return {
+          ok: true,
+          pageId: String(page.id || ''),
+          pageName: String(page.name || ''),
+          pageAccessToken: String(page.access_token || userToken),
+          igUserId: String(igNode.id),
+          username: igNode.username ? String(igNode.username) : null,
+          name: igNode.name ? String(igNode.name) : null,
+          profilePictureUrl: igNode.profile_picture_url
+            ? String(igNode.profile_picture_url)
+            : null,
+          pages,
+        }
+      }
+    }
+    return { ok: false, error: 'No Instagram professional account linked to a Page', pages }
+  }
+
   app.get('/auth/facebook/callback', async (req, res) => {
     syncMetaFromStore()
     const urls = publicUrls()
@@ -1184,11 +1284,13 @@ export function registerInstagramRoutes(app, deps) {
   <p>${error}</p>
 </body></html>`)
     }
-    if (!consumeOauthState(state) && state) {
-      // Facebook dialog may reuse state minted with login URL; allow missing map if empty state
-      if (state) {
-        pushOauthEvent({ kind: 'facebook_state_mismatch' })
-      }
+    if (state && !consumeOauthState(state)) {
+      pushOauthEvent({ kind: 'facebook_state_mismatch' })
+      return res.status(400).type('html').send(`<!doctype html>
+<html><body style="font-family:system-ui;padding:2rem">
+  <h1>Invalid or expired OAuth state</h1>
+  <p>Generate a new Login URL from the lab and try again.</p>
+</body></html>`)
     }
     if (!code) return res.status(400).send('Missing code')
     if (!ig.appId || !ig.appSecret) {
@@ -1198,26 +1300,64 @@ export function registerInstagramRoutes(app, deps) {
 </body></html>`)
     }
     try {
-      const token = await exchangeFacebookCode(code, urls.facebookLoginRedirectUri)
+      const redirectUri =
+        (ig.oauthRedirectOverride || '').trim() || urls.facebookLoginRedirectUri
+      const token = await exchangeFacebookCode(code, redirectUri)
       if (!token.ok || !token.body?.access_token) {
-        pushOauthEvent({ kind: 'facebook_token_failed' })
+        pushOauthEvent({ kind: 'facebook_token_failed', body: token.body })
         return res.status(token.status || 400).type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui;padding:2rem">
   <h1>Facebook token exchange failed</h1>
   <pre>${JSON.stringify(token.body, null, 2)}</pre>
 </body></html>`)
       }
-      ig.accessToken = String(token.body.access_token)
+
+      const userToken = String(token.body.access_token)
+      const resolved = await resolveIgFromFacebookUserToken(userToken)
+      if (resolved.ok) {
+        ig.accessToken = resolved.pageAccessToken || userToken
+        ig.igUserId = resolved.igUserId
+        ig.pageId = resolved.pageId || ig.pageId
+        connectedAccount = {
+          id: resolved.igUserId,
+          username: resolved.username,
+          name: resolved.name,
+          profile_picture_url: resolved.profilePictureUrl,
+          account_type: 'BUSINESS',
+        }
+      } else {
+        // Keep user token so operator can finish with manual IG User ID if needed.
+        ig.accessToken = userToken
+      }
+
       tokenType = 'short'
       setExpiryFromSeconds(token.body.expires_in)
       connectedAt = nowIso()
       persistConnection()
-      pushOauthEvent({ kind: 'facebook_oauth_success' })
+      broadcastSse({
+        kind: 'instagram_connection',
+        connected: Boolean(ig.accessToken && ig.igUserId),
+        connectedAt,
+        username: connectedAccount?.username || null,
+      })
+      pushOauthEvent({
+        kind: 'facebook_oauth_success',
+        mode: loginMode(),
+        igUserId: ig.igUserId || null,
+        pageId: ig.pageId || null,
+        resolvedIg: Boolean(resolved.ok),
+      })
+
+      const uiHint = process.env.FRONTEND_PUBLIC_URL || 'https://yetiwize.com'
       return res.type('html').send(`<!doctype html>
-<html><body style="font-family:system-ui;padding:2rem">
-  <h1>Facebook Login OK</h1>
-  <p>User token stored. You may still need a Page token + IG User ID for Messaging.</p>
-  <p><a href="/">Back to lab</a></p>
+<html><body style="font-family:system-ui;padding:2rem;max-width:40rem">
+  <h1>Instagram connect ${resolved.ok ? 'OK' : 'partial'}</h1>
+  <p>${
+    resolved.ok
+      ? `Linked @${resolved.username || resolved.igUserId} via Unified Login / Facebook Login for Business.`
+      : 'Facebook token stored, but no Instagram professional account was found on a linked Page. Link IG to a Facebook Page, or paste IG User ID + token in the lab.'
+  }</p>
+  <p><a href="${uiHint}">Back to lab</a></p>
 </body></html>`)
     } catch (err) {
       return res.status(500).send(err instanceof Error ? err.message : 'Facebook OAuth failed')

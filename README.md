@@ -15,10 +15,17 @@ Handles Meta webhooks, Instagram Login callbacks, Graph API proxy, and playgroun
 
 Set `PUBLIC_BASE_URL` to this service’s public HTTPS URL (example: `https://whatsapp-meta-api.onrender.com`).
 
+For newer Meta apps (Unified Login), also set in Playground or env:
+
+- `META_APP_ID` / `META_APP_SECRET`
+- `META_LOGIN_CONFIG_ID` (Configuration ID / config_id)
+- Optional `FRONTEND_PUBLIC_URL=https://yetiwize.com` for post-login “Back to lab” link
+
 Meta fields must use **this** host:
 
 - Webhook callback: `{PUBLIC_BASE_URL}/webhooks/instagram`
-- OAuth redirect: `{PUBLIC_BASE_URL}/auth/facebook/callback` or `/auth/instagram/callback`
+- OAuth redirect (Unified Login): `{PUBLIC_BASE_URL}/auth/facebook/callback`
+- OAuth redirect (legacy Instagram Login only): `{PUBLIC_BASE_URL}/auth/instagram/callback`
 
 ## Local
 

@@ -17,6 +17,7 @@ const DEFAULT_IG_SCOPES = [
  * @typedef {object} PlaygroundSettings
  * @property {string} metaAppId
  * @property {string} metaAppSecret
+ * @property {string} facebookLoginConfigId
  * @property {string} instagramOauthScopes
  * @property {string} publicBaseUrl
  * @property {string} notes
@@ -35,6 +36,8 @@ export function createPlaygroundSettingsStore(dataDir) {
     return {
       metaAppId: process.env.META_APP_ID || process.env.INSTAGRAM_APP_ID || '',
       metaAppSecret: process.env.META_APP_SECRET || process.env.INSTAGRAM_APP_SECRET || '',
+      facebookLoginConfigId:
+        process.env.META_LOGIN_CONFIG_ID || process.env.FACEBOOK_LOGIN_CONFIG_ID || '',
       instagramOauthScopes: (process.env.INSTAGRAM_OAUTH_SCOPES || DEFAULT_IG_SCOPES).trim(),
       publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, ''),
       notes: '',
@@ -63,6 +66,10 @@ export function createPlaygroundSettingsStore(dataDir) {
           typeof raw.metaAppSecret === 'string' && raw.metaAppSecret
             ? raw.metaAppSecret
             : base.metaAppSecret,
+        facebookLoginConfigId:
+          typeof raw.facebookLoginConfigId === 'string'
+            ? raw.facebookLoginConfigId.trim()
+            : base.facebookLoginConfigId,
         instagramOauthScopes:
           typeof raw.instagramOauthScopes === 'string' && raw.instagramOauthScopes.trim()
             ? raw.instagramOauthScopes.trim()
@@ -112,6 +119,7 @@ export function createPlaygroundSettingsStore(dataDir) {
       metaAppId: settings.metaAppId || null,
       hasMetaAppSecret: Boolean(settings.metaAppSecret),
       metaAppSecretMasked: maskSecret(settings.metaAppSecret),
+      facebookLoginConfigId: settings.facebookLoginConfigId || null,
       instagramOauthScopes: settings.instagramOauthScopes || DEFAULT_IG_SCOPES,
       publicBaseUrl: settings.publicBaseUrl || null,
       notes: settings.notes || '',
@@ -135,6 +143,9 @@ export function createPlaygroundSettingsStore(dataDir) {
       if (next && !next.includes('•')) {
         settings.metaAppSecret = next
       }
+    }
+    if (typeof body.facebookLoginConfigId === 'string') {
+      settings.facebookLoginConfigId = body.facebookLoginConfigId.trim()
     }
     if (typeof body.instagramOauthScopes === 'string' && body.instagramOauthScopes.trim()) {
       settings.instagramOauthScopes = body.instagramOauthScopes
@@ -180,18 +191,22 @@ export function createPlaygroundSettingsStore(dataDir) {
       appId: settings.metaAppId || '',
       appSecret: settings.metaAppSecret || '',
       scopes: settings.instagramOauthScopes || DEFAULT_IG_SCOPES,
+      configId: settings.facebookLoginConfigId || '',
     }
   }
 
   /**
    * Keep Instagram in-memory fields aligned after UI save.
-   * @param {{ appId?: string, appSecret?: string, scopes?: string }} patch
+   * @param {{ appId?: string, appSecret?: string, scopes?: string, configId?: string }} patch
    */
   function applyMetaAppPatch(patch = {}) {
     if (typeof patch.appId === 'string') settings.metaAppId = patch.appId.trim()
     if (typeof patch.appSecret === 'string') {
       const next = patch.appSecret.trim()
       if (next && !next.includes('•')) settings.metaAppSecret = next
+    }
+    if (typeof patch.configId === 'string') {
+      settings.facebookLoginConfigId = patch.configId.trim()
     }
     if (typeof patch.scopes === 'string' && patch.scopes.trim()) {
       settings.instagramOauthScopes = patch.scopes
