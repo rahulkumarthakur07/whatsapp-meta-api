@@ -618,35 +618,55 @@ export function registerInstagramRoutes(app, deps) {
     return { ok: response.ok, status: response.status, body }
   }
 
-  async function exchangeFacebookCode(code, redirectUri) {
+  async function exchangeFacebookCode(code, redirectUri, { unified = false } = {}) {
     // Strip Facebook's `#_=_` suffix if a client ever forwarded it into the code value.
     const cleanCode = String(code || '')
       .replace(/#_=_$/, '')
       .replace(/#.*$/, '')
       .trim()
-    const params = new URLSearchParams({
-      client_id: ig.appId,
-      client_secret: ig.appSecret,
-      redirect_uri: redirectUri,
-      code: cleanCode,
-    })
-    // Prefer versioned + unversioned Graph OAuth endpoints (same params).
-    const urls = [
-      graphUrl(`/oauth/access_token?${params}`),
-      `https://graph.facebook.com/oauth/access_token?${params}`,
-    ]
-    let last = { ok: false, status: 0, body: null }
-    for (const url of urls) {
-      const response = await fetch(url)
-      const text = await response.text()
-      let body = null
-      try {
-        body = text ? JSON.parse(text) : null
-      } catch {
-        body = { raw: text }
+
+    // Unified Login docs exchange with client_id + client_secret + code only.
+    // Classic Facebook Login also requires the same redirect_uri used at authorize time.
+    /** @type {URLSearchParams[]} */
+    const paramSets = []
+    if (unified) {
+      paramSets.push(
+        new URLSearchParams({
+          client_id: ig.appId,
+          client_secret: ig.appSecret,
+          code: cleanCode,
+        }),
+      )
+    }
+    paramSets.push(
+      new URLSearchParams({
+        client_id: ig.appId,
+        client_secret: ig.appSecret,
+        redirect_uri: redirectUri,
+        code: cleanCode,
+      }),
+    )
+
+    let last = { ok: false, status: 0, body: null, tried: [] }
+    for (const params of paramSets) {
+      for (const base of [graphUrl('/oauth/access_token'), 'https://graph.facebook.com/oauth/access_token']) {
+        const url = `${base}?${params}`
+        const response = await fetch(url)
+        const text = await response.text()
+        let body = null
+        try {
+          body = text ? JSON.parse(text) : null
+        } catch {
+          body = { raw: text }
+        }
+        last = {
+          ok: response.ok,
+          status: response.status,
+          body,
+          tried: [...(last.tried || []), { hasRedirectUri: params.has('redirect_uri') }],
+        }
+        if (response.ok && body?.access_token) return last
       }
-      last = { ok: response.ok, status: response.status, body }
-      if (response.ok && body?.access_token) return last
     }
     return last
   }
@@ -1378,34 +1398,113 @@ export function registerInstagramRoutes(app, deps) {
   })
 
   async function resolveIgFromFacebookUserToken(userToken) {
-    const accountsUrl = graphUrl(
-      `/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(userToken)}`,
-    )
-    const accountsRes = await fetch(accountsUrl)
-    const accountsBody = await accountsRes.json().catch(() => null)
-    if (!accountsRes.ok) {
-      return { ok: false, error: accountsBody, pages: [] }
-    }
-    const pages = Array.isArray(accountsBody?.data) ? accountsBody.data : []
-    for (const page of pages) {
-      const igNode = page?.instagram_business_account
-      if (igNode?.id) {
+    const attempts = []
+
+    // Unified Login (Business Integration System User token):
+    // /me is NOT the Instagram account. Use assigned_instagram_accounts.
+    try {
+      const assignedUrl = graphUrl(
+        `/me/assigned_instagram_accounts?fields=id,username,name,profile_picture_url&access_token=${encodeURIComponent(userToken)}`,
+      )
+      const assignedRes = await fetch(assignedUrl)
+      const assignedBody = await assignedRes.json().catch(() => null)
+      attempts.push({
+        via: 'me/assigned_instagram_accounts',
+        ok: assignedRes.ok,
+        body: assignedBody,
+      })
+      const rows = Array.isArray(assignedBody?.data) ? assignedBody.data : []
+      if (assignedRes.ok && rows[0]?.id) {
+        const igNode = rows[0]
+        let clientBusinessId = null
+        try {
+          const meBiz = await fetch(
+            graphUrl(
+              `/me?fields=client_business_id&access_token=${encodeURIComponent(userToken)}`,
+            ),
+          )
+          const meBizBody = await meBiz.json().catch(() => null)
+          if (meBiz.ok && meBizBody?.client_business_id) {
+            clientBusinessId = String(meBizBody.client_business_id)
+          }
+        } catch {
+          /* optional */
+        }
         return {
           ok: true,
-          pageId: String(page.id || ''),
-          pageName: String(page.name || ''),
-          pageAccessToken: String(page.access_token || userToken),
+          via: 'me/assigned_instagram_accounts',
+          pageId: '',
+          pageName: '',
+          pageAccessToken: userToken,
           igUserId: String(igNode.id),
           username: igNode.username ? String(igNode.username) : null,
           name: igNode.name ? String(igNode.name) : null,
           profilePictureUrl: igNode.profile_picture_url
             ? String(igNode.profile_picture_url)
             : null,
-          pages,
+          clientBusinessId,
+          pages: [],
+          attempts,
         }
       }
+    } catch (err) {
+      attempts.push({
+        via: 'me/assigned_instagram_accounts',
+        error: err instanceof Error ? err.message : String(err),
+      })
     }
-    return { ok: false, error: 'No Instagram professional account linked to a Page', pages }
+
+    // Classic Facebook Login: Page → instagram_business_account
+    try {
+      const accountsUrl = graphUrl(
+        `/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(userToken)}`,
+      )
+      const accountsRes = await fetch(accountsUrl)
+      const accountsBody = await accountsRes.json().catch(() => null)
+      attempts.push({ via: 'me/accounts', ok: accountsRes.ok, body: accountsBody })
+      const pages = Array.isArray(accountsBody?.data) ? accountsBody.data : []
+      for (const page of pages) {
+        const igNode = page?.instagram_business_account
+        if (igNode?.id) {
+          return {
+            ok: true,
+            via: 'me/accounts',
+            pageId: String(page.id || ''),
+            pageName: String(page.name || ''),
+            pageAccessToken: String(page.access_token || userToken),
+            igUserId: String(igNode.id),
+            username: igNode.username ? String(igNode.username) : null,
+            name: igNode.name ? String(igNode.name) : null,
+            profilePictureUrl: igNode.profile_picture_url
+              ? String(igNode.profile_picture_url)
+              : null,
+            pages,
+            attempts,
+          }
+        }
+      }
+      if (accountsRes.ok) {
+        return {
+          ok: false,
+          error:
+            'No Instagram professional account found. For Unified Login, Meta must share an Instagram asset. For classic login, link IG Professional to a Facebook Page.',
+          pages,
+          attempts,
+        }
+      }
+      return { ok: false, error: accountsBody, pages: [], attempts }
+    } catch (err) {
+      attempts.push({
+        via: 'me/accounts',
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        pages: [],
+        attempts,
+      }
+    }
   }
 
   app.get('/auth/facebook/callback', async (req, res) => {
@@ -1444,13 +1543,16 @@ export function registerInstagramRoutes(app, deps) {
         (stateMeta && stateMeta.redirectUri) ||
         (ig.oauthRedirectOverride || '').trim() ||
         urls.facebookLoginRedirectUri
-      const token = await exchangeFacebookCode(code, redirectUri)
+      const unified =
+        (stateMeta && stateMeta.mode === 'unified') || loginMode() === 'unified'
+      const token = await exchangeFacebookCode(code, redirectUri, { unified })
       if (!token.ok || !token.body?.access_token) {
         pushOauthEvent({
           kind: 'facebook_token_failed',
           body: token.body,
           redirectUri,
           appId: ig.appId,
+          unified,
         })
         const metaMsg = token.body?.error?.message || 'Token exchange failed'
         return res.status(token.status || 400).type('html').send(`<!doctype html>
@@ -1485,11 +1587,11 @@ export function registerInstagramRoutes(app, deps) {
           account_type: 'BUSINESS',
         }
       } else {
-        // Keep user token so operator can finish with manual IG User ID if needed.
+        // Keep token so operator can finish with Meta Add account / manual IG User ID.
         ig.accessToken = userToken
       }
 
-      tokenType = 'short'
+      tokenType = unified ? 'long' : 'short'
       setExpiryFromSeconds(token.body.expires_in)
       connectedAt = nowIso()
       persistConnection()
@@ -1501,21 +1603,35 @@ export function registerInstagramRoutes(app, deps) {
       })
       pushOauthEvent({
         kind: 'facebook_oauth_success',
-        mode: loginMode(),
+        mode: unified ? 'unified' : loginMode(),
         igUserId: ig.igUserId || null,
         pageId: ig.pageId || null,
         resolvedIg: Boolean(resolved.ok),
+        via: resolved.via || null,
+        attempts: resolved.attempts || null,
       })
 
       const uiHint = process.env.FRONTEND_PUBLIC_URL || 'https://yetiwize.com'
+      const attemptSummary = JSON.stringify(resolved.attempts || [], null, 2)
       return res.type('html').send(`<!doctype html>
-<html><body style="font-family:system-ui;padding:2rem;max-width:40rem">
+<html><body style="font-family:system-ui;padding:2rem;max-width:44rem">
   <h1>Instagram connect ${resolved.ok ? 'OK' : 'partial'}</h1>
   <p>${
     resolved.ok
-      ? `Linked @${resolved.username || resolved.igUserId} via Unified Login / Facebook Login for Business.`
-      : 'Facebook token stored, but no Instagram professional account was found on a linked Page. Link IG to a Facebook Page, or paste IG User ID + token in the lab.'
+      ? `Linked @${resolved.username || resolved.igUserId} via ${resolved.via || 'Unified Login'}.`
+      : 'Token stored, but no Instagram professional account ID was returned. During Unified Login, select/share the Instagram asset (Rahul.Yetiwize). Or use Meta → Add account → paste token + IG id in the lab.'
   }</p>
+  ${
+    resolved.ok
+      ? ''
+      : `<p><strong>What to do</strong></p>
+  <ol>
+    <li>Lab → Generate Login URL again</li>
+    <li>In the Meta dialog, choose business portfolio and <strong>share the Instagram account</strong></li>
+    <li>Or Meta Unified login → Step 2 Add account → Generate token → Connect with access token in lab</li>
+  </ol>
+  <details><summary>Debug attempts</summary><pre>${attemptSummary}</pre></details>`
+  }
   <p><a href="${uiHint}">Back to lab</a></p>
 </body></html>`)
     } catch (err) {
